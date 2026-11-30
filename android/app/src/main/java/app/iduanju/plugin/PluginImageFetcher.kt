@@ -45,6 +45,7 @@ class PluginImageFetcher(private val ref: String, private val options: Options) 
         r.transform?.let { t ->
             data = when (t.optString("type")) {
                 "aes" -> PluginMedia.aes(t, data)
+                "xor" -> PluginMedia.xor(t, data)
                 "stripes" -> unscramble(data, t.optInt("segments"))
                 else -> data
             }

@@ -48,8 +48,26 @@ class PluginHost(
     val id get() = manifest.id
     private val policy = DomainPolicy(manifest.httpDomains + extraDomains)
     private val cookies = HashMap<String, MutableList<Cookie>>()
+    private val pendingExtraCookies = ThreadLocal<Map<String, String>?>()
     private val jar = object : CookieJar {
-        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookies) { cookies.values.flatten().filter { it.matches(url) && it.expiresAt > System.currentTimeMillis() } }
+        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookies) {
+            val now = System.currentTimeMillis()
+            val matched = cookies.values.flatten().filter { it.matches(url) && it.expiresAt > now }.toMutableList()
+            val seen = matched.mapTo(HashSet()) { it.name }
+            val extra = pendingExtraCookies.get()
+            if (!extra.isNullOrEmpty()) {
+                for ((k, v) in extra.entries.sortedBy { it.key }) {
+                    if (k in seen) continue
+                    runCatching {
+                        Cookie.Builder().name(k).value(v).domain(url.host).path("/").build()
+                    }.getOrNull()?.let {
+                        matched.add(it)
+                        seen.add(k)
+                    }
+                }
+            }
+            matched
+        }
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = synchronized(this@PluginHost.cookies) {
             for (c in cookies) { val l = this@PluginHost.cookies.getOrPut(c.domain) { ArrayList() }; l.removeAll { it.name == c.name && it.path == c.path }; l.add(c) }
             persistSession()
@@ -140,9 +158,11 @@ class PluginHost(
         }
         return when (name) {
             "host.version" -> out(JSONObject().put("app", PluginManifest.APP_VERSION).put("spec", "idj1"))
-            "host.has" -> out(str("cap") in setOf("http", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url"))
+            "host.has" -> out(str("cap") in setOf("http", "http.cookies", "cookie", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url"))
             "http.request" -> out(httpRequest(a))
             "http.allowed" -> out(allowed(str("url")))
+            "cookie.get" -> out(cookieGet(a))
+            "cookie.set" -> { cookieSet(a); null }
             "html.parse" -> out(htmlParse(str("text"), str("base")))
             "html.select" -> out(JSONArray(htmlSelect(a.optInt("id"), str("q"), a.optBoolean("first"))))
             "html.text" -> out(node(a.optInt("id")).text())
@@ -155,8 +175,10 @@ class PluginHost(
             "crypto.aes" -> {
                 val e = str("op") == "encrypt"; val kenc = a.optString("keyEncoding", "utf8")
                 val iv = if (a.has("iv") && !a.isNull("iv")) dec(str("iv"), a.optString("ivEncoding", kenc)) else null
+                val aadRaw = if (a.has("aad") && !a.isNull("aad")) str("aad") else ""
+                val aad = if (aadRaw.isNotEmpty()) dec(aadRaw, a.optString("aadEncoding", kenc)) else null
                 val data = dec(str("data"), a.optString("in", if (e) "utf8" else "base64"))
-                out(enc(aes(e, a.optString("mode", "cbc"), dec(str("key"), kenc), iv, data, a.optString("padding", "pkcs7") != "none"), a.optString("out", if (e) "base64" else "utf8")))
+                out(enc(aes(e, a.optString("mode", "cbc"), dec(str("key"), kenc), iv, data, a.optString("padding", "pkcs7") != "none", aad), a.optString("out", if (e) "base64" else "utf8")))
             }
             "crypto.rsa" -> {
                 val pk = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(pemBytes(str("publicKeyPem"))))
@@ -258,6 +280,59 @@ class PluginHost(
     }
 
     private fun needStorage() { if (!manifest.storage) throw PluginException("E_PERMISSION", "manifest 没有声明 permissions.storage") }
+    private fun needLogin() { if (!manifest.login) throw PluginException("E_PERMISSION", "manifest 没有声明 permissions.login") }
+
+    private fun sanitizeCookieMap(obj: JSONObject?): Map<String, String> {
+        if (obj == null || obj.length() == 0) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (k in obj.keys()) {
+            val name = k.trim()
+            if (name.isEmpty() || name.length > 128 || name.any { it == ';' || it == '=' || it == '\r' || it == '\n' || it.isWhitespace() }) continue
+            val raw = if (obj.isNull(k)) "" else secretsIn(obj.get(k).toString())
+            val valStr = raw.replace("\r", "").replace("\n", "")
+            if (valStr.length > 4096 || valStr.contains(';')) continue
+            out[name] = valStr
+        }
+        return out
+    }
+
+    private fun cookieGet(a: JSONObject): Any? {
+        needLogin()
+        val url = check(secretsIn(a.optString("url")))
+        val cs = jar.loadForRequest(url)
+        val name = a.optString("name").trim()
+        if (name.isNotEmpty()) {
+            return cs.firstOrNull { it.name == name }?.value
+        }
+        val map = JSONObject()
+        for (c in cs) {
+            if (!map.has(c.name)) map.put(c.name, c.value)
+        }
+        return map
+    }
+
+    private fun cookieSet(a: JSONObject) {
+        needLogin()
+        val url = check(secretsIn(a.optString("url")))
+        val name = a.optString("name").trim()
+        if (name.isEmpty() || name.length > 128 || name.any { it == ';' || it == '=' || it == '\r' || it == '\n' || it.isWhitespace() }) {
+            throw PluginException("E_PARSE", "Cookie 名称不合法")
+        }
+        val valStr = secretsIn(a.optString("value")).replace("\r", "").replace("\n", "")
+        if (valStr.length > 4096 || valStr.contains(';')) {
+            throw PluginException("E_PARSE", "Cookie 值不合法")
+        }
+        val built = runCatching {
+            Cookie.Builder()
+                .name(name)
+                .value(valStr)
+                .domain(url.host)
+                .path("/")
+                .expiresAt(System.currentTimeMillis() + 30L * 24 * 60 * 60_000L)
+                .build()
+        }.getOrNull() ?: throw PluginException("E_PARSE", "Cookie 格式不合法")
+        jar.saveFromResponse(url, listOf(built))
+    }
 
     // ---- http ----
     private fun httpRequest(a: JSONObject): JSONObject {
@@ -289,60 +364,66 @@ class PluginHost(
         }
         val timeout = (a.optInt("timeout", 20_000) / 1000L).coerceIn(1, 60)
         val follow = a.optString("redirect", "follow") != "manual"
+        val extraCookies = sanitizeCookieMap(a.optJSONObject("cookies"))
         val respType = a.optString("responseType", "text")
         val client = baseHttp.newBuilder().callTimeout(timeout, TimeUnit.SECONDS).build()
         var hops = 0; var m = method; var bd = body; var retriedCf = false; var clearedStale = false
-        while (true) {
-            rateLimit()
-            val start = System.currentTimeMillis()
-            val (status, hdrs, data) = fixture?.invoke(m, url.toString()) ?: run {
-                val rb = Request.Builder().url(url)
-                headers.forEach { (k, v) -> rb.header(k, v) }
-                if (bd != null || m == "POST" || m == "PUT" || m == "PATCH") rb.method(m, (bd ?: ByteArray(0)).toRequestBody(ctype?.toMediaTypeOrNull())) else rb.method(m, null)
-                try {
-                    client.newCall(rb.build()).execute().use { r ->
-                        val bytes = r.body?.byteStream()?.use { s -> readCapped(s, MAX_BODY + 1) } ?: ByteArray(0)
-                        if (bytes.size > MAX_BODY) throw PluginException("E_NETWORK", "响应超过 20MB")
-                        Triple(r.code, r.headers.toMultimap().mapKeys { it.key.lowercase() }.mapValues { it.value.joinToString(", ") }, bytes)
-                    }
-                } catch (e: PluginException) { throw e } catch (e: java.io.InterruptedIOException) {
-                    log("✕ $m ${url.host}${url.encodedPath} · 超时"); throw PluginException("E_TIMEOUT", "${url.host}：${e.message}")
-                } catch (e: Exception) { log("✕ $m ${url.host}${url.encodedPath} · ${e.message}"); throw PluginException("E_NETWORK", "${url.host}：${e.message}") }
-            }
-            log("$status $m ${url.host}${url.encodedPath} · ${data.size}B · ${System.currentTimeMillis() - start}ms")
-            val loc = hdrs["location"]
-            if (follow && status in 300..399 && loc != null && hops < 10) {
-                val next = url.resolve(loc) ?: throw PluginException("E_NETWORK", "跳转地址无效")
-                try { check(next.toString()) } catch (e: PluginException) { log("✕ 跳转被拦截 ${url.host} → ${next.host}"); throw PluginException("E_PERMISSION", "跳转到未授权地址：${next.host}") }
-                url = next; hops++
-                if (status == 303 || ((status == 301 || status == 302) && m == "POST")) { m = "GET"; bd = null }
-                continue
-            }
-            val text = if (respType != "base64") decodeText(data, hdrs["content-type"]) else null
-            val challenge = isCloudflareChallenge(status, hdrs, text)
-            if (challenge && retriedCf) dropClearance(url)
-            if (!challenge && !retriedCf && !clearedStale && (status == 403 || status == 503) && hasClearance(url)) {
-                dropClearance(url); clearedStale = true; continue
-            }
-            if (!retriedCf && challenge) {
-                val handler = onVerifyRequired
-                if (manifest.cloudflare && handler != null) {
-                    log("⚠ ${url.host} 触发站点验证，等待用户完成验证")
-                    if (handler(url.toString())) {
-                        retriedCf = true
-                        headers["User-Agent"] = learnedUA ?: DEFAULT_UA
-                        continue
-                    }
-                    throw PluginException("E_CF_REQUIRED", "已取消站点验证")
+        if (extraCookies.isNotEmpty()) pendingExtraCookies.set(extraCookies)
+        try {
+            while (true) {
+                rateLimit()
+                val start = System.currentTimeMillis()
+                val (status, hdrs, data) = fixture?.invoke(m, url.toString()) ?: run {
+                    val rb = Request.Builder().url(url)
+                    headers.forEach { (k, v) -> rb.header(k, v) }
+                    if (bd != null || m == "POST" || m == "PUT" || m == "PATCH") rb.method(m, (bd ?: ByteArray(0)).toRequestBody(ctype?.toMediaTypeOrNull())) else rb.method(m, null)
+                    try {
+                        client.newCall(rb.build()).execute().use { r ->
+                            val bytes = r.body?.byteStream()?.use { s -> readCapped(s, MAX_BODY + 1) } ?: ByteArray(0)
+                            if (bytes.size > MAX_BODY) throw PluginException("E_NETWORK", "响应超过 20MB")
+                            Triple(r.code, r.headers.toMultimap().mapKeys { it.key.lowercase() }.mapValues { it.value.joinToString(", ") }, bytes)
+                        }
+                    } catch (e: PluginException) { throw e } catch (e: java.io.InterruptedIOException) {
+                        log("✕ $m ${url.host}${url.encodedPath} · 超时"); throw PluginException("E_TIMEOUT", "${url.host}：${e.message}")
+                    } catch (e: Exception) { log("✕ $m ${url.host}${url.encodedPath} · ${e.message}"); throw PluginException("E_NETWORK", "${url.host}：${e.message}") }
                 }
+                log("$status $m ${url.host}${url.encodedPath} · ${data.size}B · ${System.currentTimeMillis() - start}ms")
+                val loc = hdrs["location"]
+                if (follow && status in 300..399 && loc != null && hops < 10) {
+                    val next = url.resolve(loc) ?: throw PluginException("E_NETWORK", "跳转地址无效")
+                    try { check(next.toString()) } catch (e: PluginException) { log("✕ 跳转被拦截 ${url.host} → ${next.host}"); throw PluginException("E_PERMISSION", "跳转到未授权地址：${next.host}") }
+                    url = next; hops++
+                    if (status == 303 || ((status == 301 || status == 302) && m == "POST")) { m = "GET"; bd = null }
+                    continue
+                }
+                val text = if (respType != "base64") decodeText(data, hdrs["content-type"]) else null
+                val challenge = isCloudflareChallenge(status, hdrs, text)
+                if (challenge && retriedCf) dropClearance(url)
+                if (!challenge && !retriedCf && !clearedStale && (status == 403 || status == 503) && hasClearance(url)) {
+                    dropClearance(url); clearedStale = true; continue
+                }
+                if (!retriedCf && challenge) {
+                    val handler = onVerifyRequired
+                    if (manifest.cloudflare && handler != null) {
+                        log("⚠ ${url.host} 触发站点验证，等待用户完成验证")
+                        if (handler(url.toString())) {
+                            retriedCf = true
+                            headers["User-Agent"] = learnedUA ?: DEFAULT_UA
+                            continue
+                        }
+                        throw PluginException("E_CF_REQUIRED", "已取消站点验证")
+                    }
+                }
+                val o = JSONObject().put("status", status).put("url", url.toString()).put("headers", JSONObject(hdrs))
+                o.put("body", when {
+                    text == null -> Base64.getEncoder().encodeToString(data)
+                    respType == "json" -> try { JSONTokener(text).nextValue() } catch (_: Exception) { JSONObject.NULL }
+                    else -> text
+                })
+                return o
             }
-            val o = JSONObject().put("status", status).put("url", url.toString()).put("headers", JSONObject(hdrs))
-            o.put("body", when {
-                text == null -> Base64.getEncoder().encodeToString(data)
-                respType == "json" -> try { JSONTokener(text).nextValue() } catch (_: Exception) { JSONObject.NULL }
-                else -> text
-            })
-            return o
+        } finally {
+            pendingExtraCookies.remove()
         }
     }
 
@@ -411,13 +492,19 @@ class PluginHost(
             val n = when (alg.lowercase()) { "md5" -> "HmacMD5"; "sha1" -> "HmacSHA1"; "sha256" -> "HmacSHA256"; "sha512" -> "HmacSHA512"; else -> throw fail("不支持的 HMAC $alg") }
             return Mac.getInstance(n).apply { init(SecretKeySpec(key, n)) }.doFinal(d)
         }
-        fun aes(encrypt: Boolean, mode: String, key: ByteArray, iv: ByteArray?, data: ByteArray, padding: Boolean): ByteArray {
+        fun aes(encrypt: Boolean, mode: String, key: ByteArray, iv: ByteArray?, data: ByteArray, padding: Boolean, aad: ByteArray? = null): ByteArray {
             if (key.size !in setOf(16, 24, 32)) throw fail("AES key 长度必须是 16/24/32 字节")
             val op = if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE
             val k = SecretKeySpec(key, "AES")
             return try {
                 when (mode.lowercase()) {
-                    "gcm" -> { if (iv == null) throw fail("GCM 需要 iv"); Cipher.getInstance("AES/GCM/NoPadding").apply { init(op, k, GCMParameterSpec(128, iv)) }.doFinal(data) }
+                    "gcm" -> {
+                        if (iv == null) throw fail("GCM 需要 iv")
+                        Cipher.getInstance("AES/GCM/NoPadding").apply {
+                            init(op, k, GCMParameterSpec(128, iv))
+                            if (aad != null && aad.isNotEmpty()) updateAAD(aad)
+                        }.doFinal(data)
+                    }
                     "ctr" -> { if (iv?.size != 16) throw fail("CTR 需要 16 字节 iv"); Cipher.getInstance("AES/CTR/NoPadding").apply { init(op, k, IvParameterSpec(iv)) }.doFinal(data) }
                     "cbc" -> { if (iv?.size != 16) throw fail("CBC 需要 16 字节 iv"); Cipher.getInstance("AES/CBC/" + if (padding) "PKCS5Padding" else "NoPadding").apply { init(op, k, IvParameterSpec(iv)) }.doFinal(data) }
                     "ecb" -> Cipher.getInstance("AES/ECB/" + if (padding) "PKCS5Padding" else "NoPadding").apply { init(op, k) }.doFinal(data)
