@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.iduanju.IdjApp
+import app.iduanju.core.plugin.DomainRule
 import app.iduanju.core.plugin.PluginException
 import app.iduanju.core.plugin.PluginManifest
 import app.iduanju.plugin.PluginStore
@@ -66,6 +67,7 @@ fun PluginsScreen(onBack: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<String?>(null) }   // url | paste | sub | cms
     var removing by remember { mutableStateOf<Pair<String, String>?>(null) }  // kind:id to name
+    var domainsPlugin by remember { mutableStateOf<Pair<String, String>?>(null) }  // id to name
 
     fun report(ok: String?, err: String?) { message = ok ?: err; error = ok == null; message?.let { GlassToast.show(it, long = true) } }
     fun run(work: suspend () -> String) {
@@ -114,9 +116,10 @@ fun PluginsScreen(onBack: () -> Unit) {
                     installed.forEachIndexed { i, p ->
                         if (i > 0) RowDivider()
                         key(p.id) {
-                            SourceRow(if (p.type == "comic") ProfileIcons.manga else ProfileIcons.plugin, p.name, listOfNotNull(typeLabel(p.type), if (p.adult) "18+" else null),
+                            SourceRow(if (p.type == "comic") ProfileIcons.manga else ProfileIcons.plugin, p.name, listOfNotNull(typeLabel(p.type), if (p.adult) "18+" else null, if (p.extraDomains.isNotEmpty()) "授权域 +${p.extraDomains.size}" else null),
                                 "v${p.version} · ${originLabel(p.origin)} · ${if (p.enabled) "已启用" else "已停用"}", p.enabled,
-                                onToggle = { store.setEnabled(p.id, it) }) { removing = "plugin:${p.id}" to p.name }
+                                onToggle = { store.setEnabled(p.id, it) },
+                                onOpenDomains = { domainsPlugin = p.id to p.name }) { removing = "plugin:${p.id}" to p.name }
                         }
                     }
                 }
@@ -256,12 +259,62 @@ fun PluginsScreen(onBack: () -> Unit) {
             },
         )
     }
+    domainsPlugin?.let { (pid, pname) ->
+        PluginDomainsDialog(store, pid, pname, onDismiss = { domainsPlugin = null }) { msg -> report(msg, null) }
+    }
 }
 
-/** Installed plugin / 采集站 row: icon · name + tags · caption · switch · ⋯ (remove). */
+/** 域名权限: user-granted extra domains for one plugin (persisted via [PluginStore.addDomain] / [PluginStore.removeDomain]). */
+@Composable
+private fun PluginDomainsDialog(store: PluginStore, pluginId: String, pluginName: String, onDismiss: () -> Unit, onReport: (String) -> Unit) {
+    val c = IdjThemeColors
+    var input by remember(pluginId) { mutableStateOf("") }
+    val parsed = remember(input) { DomainRule.parse(input) }
+    val rec = store.plugins.firstOrNull { it.id == pluginId }
+    val granted = rec?.extraDomains.orEmpty()
+    val declared = remember(pluginId) { store.manifest(pluginId)?.httpDomains.orEmpty() }
+    fun submit() {
+        val rule = parsed ?: return
+        if (store.addDomain(pluginId, rule.text)) {
+            onReport("已授权 ${rule.text}")
+            input = ""
+        }
+    }
+    GlassConfirm(
+        onDismissRequest = onDismiss,
+        title = "域名权限 · $pluginName",
+        confirmText = "添加",
+        onConfirm = { submit() },
+        dismissText = "关闭",
+        confirmEnabled = parsed != null,
+        message = "插件请求未声明的域名时会先弹窗询问；这里也可以预先授权（如站点更换域名或独立图床）。支持 example.com 或 *.example.com。",
+    ) {
+        GlassTextField(input, { input = it }, placeholder = "cdn.example.com 或 *.example.com", keyboardOptions = UrlKeyboard,
+            keyboardActions = KeyboardActions(onDone = { if (parsed != null) submit() }))
+        if (granted.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("已授权（${granted.size}）", color = c.secondary, fontSize = 12.sp)
+            granted.forEach { dom ->
+                Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(dom, color = c.text, fontSize = 13.5.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextAction("移除") { store.removeDomain(pluginId, dom); onReport("已移除授权 $dom") }
+                }
+            }
+        }
+        if (declared.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("插件声明（${declared.size}）", color = c.secondary, fontSize = 12.sp)
+            declared.forEach { dom ->
+                Text(dom, color = c.secondary, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** Installed plugin / 采集站 row: icon · name + tags · caption · switch · ⋯ (域名权限 / remove). */
 @Composable
 private fun SourceRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, tags: List<String>, sub: String, on: Boolean,
-    onToggle: (Boolean) -> Unit, onRemove: () -> Unit) {
+    onToggle: (Boolean) -> Unit, onOpenDomains: (() -> Unit)? = null, onRemove: () -> Unit) {
     val c = IdjThemeColors
     var menu by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -279,6 +332,9 @@ private fun SourceRow(icon: androidx.compose.ui.graphics.vector.ImageVector, tit
         Box {
             PlainIconButton(Icons.Rounded.MoreHoriz, "更多：$title", tint = c.secondary) { menu = true }
             GlassMenu(menu, { menu = false }) {
+                if (onOpenDomains != null) {
+                    GlassMenuItem("域名权限") { menu = false; onOpenDomains() }
+                }
                 GlassMenuItem("删除", icon = Icons.Outlined.Delete, destructive = true) { menu = false; onRemove() }
             }
         }

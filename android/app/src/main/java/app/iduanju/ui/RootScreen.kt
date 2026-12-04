@@ -306,6 +306,7 @@ fun RootScreen(initialRoute: String? = null) {
             backdrop = if (showChromeNav) backdrop else null,
         )
         app.iduanju.ui.components.SiteVerifyHostOverlay()
+        app.iduanju.ui.components.DomainAuthHostOverlay()
     }
 }
 
